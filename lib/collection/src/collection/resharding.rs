@@ -203,15 +203,14 @@ impl Collection {
                 shard_holder.remove_shard_from_key_mapping(resharding_key.shard_id, shard_key)?;
             }
 
-            shard_holder
-                .drop_and_remove_shard(resharding_key.shard_id)
-                .await?;
-
+            // Persist the decremented shard count *before* dropping the shard
+            // directory, so a crash between the two never leaves `shard_number`
+            // pointing at a deleted dir (which would panic the loader on startup).
             {
                 let mut config = self.collection_config.write().await;
                 match config.params.sharding_method.unwrap_or_default() {
-                    // Idempotent: set the shard count to the id of the just
-                    // removed shard (which equals the new count, since shard
+                    // Idempotent: set the shard count to the id of the shard
+                    // being removed (which equals the new count, since shard
                     // ids are contiguous and this was the highest one). A
                     // replay converges to the same value instead of
                     // decrementing again.
@@ -233,6 +232,10 @@ impl Collection {
                     ShardingMethod::Custom => {}
                 }
             }
+
+            shard_holder
+                .drop_and_remove_shard(resharding_key.shard_id)
+                .await?;
         }
 
         Ok(())
