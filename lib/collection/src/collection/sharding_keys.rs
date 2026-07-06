@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use common::counter::hardware_accumulator::HwMeasurementAcc;
 use segment::types::ShardKey;
@@ -76,12 +76,6 @@ impl Collection {
             ShardingMethod::Custom => {}
         }
 
-        if state.shards_key_mapping.contains_key(&shard_key) {
-            return Err(CollectionError::bad_request(format!(
-                "Shard key {shard_key} already exists"
-            )));
-        }
-
         let all_peers: HashSet<_> = self
             .channel_service
             .id_to_address
@@ -102,11 +96,43 @@ impl Collection {
             )));
         }
 
-        let max_shard_id = state.max_shard_id();
+        // The loop below persists shard_key_mapping.json incrementally (one
+        // add_shard per placement entry), so a crash mid-loop leaves a subset of
+        // the key's shards on disk. On replay, reuse the same base id and skip
+        // the shards that already completed, instead of rejecting the re-apply
+        // (which would leave this peer with only a subset of the key's shards).
+        let existing_ids: BTreeSet<ShardId> = state
+            .shards_key_mapping
+            .get(&shard_key)
+            .map(|ids| ids.iter().copied().collect())
+            .unwrap_or_default();
+
+        let base_id = match existing_ids.first() {
+            // First attempt: allocate ids just past the current maximum
+            None => state.max_shard_id() + 1,
+            // Replay: ids were assigned contiguously from this base on the first attempt
+            Some(&base_id) => {
+                debug_assert!(
+                    existing_ids
+                        .iter()
+                        .all(|id| (*id - base_id) < placement.len() as ShardId),
+                    "existing shard ids for key must fall within the allocated range",
+                );
+                base_id
+            }
+        };
+
         let payload_schema = self.payload_index_schema.read().schema.clone();
 
         for (idx, shard_replicas_placement) in placement.iter().enumerate() {
-            let shard_id = max_shard_id + idx as ShardId + 1;
+            let shard_id = base_id + idx as ShardId;
+
+            // Skip shards that already completed on a previous attempt: presence
+            // in the mapping implies all per-shard steps finished, because
+            // add_shard is the last one.
+            if existing_ids.contains(&shard_id) {
+                continue;
+            }
 
             let replica_set = self
                 .create_replica_set(
