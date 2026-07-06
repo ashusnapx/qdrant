@@ -125,7 +125,34 @@ pub fn validate_transfer(
         )));
     }
 
-    if let Some(existing_transfer) = check_transfer_conflicts(transfer, current_transfers.iter()) {
+    // An existing transfer identical by key is either this same consensus entry
+    // being re-applied after a crash mid-apply, or a duplicate proposal racing
+    // the original. Distinguish by the destination replica state: Start's last
+    // step sets it to a transfer-related state, so if it is set, the original
+    // fully applied and the duplicate must be dismissed. Otherwise fall through
+    // and re-run the (idempotent) start to reconcile the partial state —
+    // dismissing it would permanently leave this peer without the destination
+    // replica.
+    if get_transfer(&transfer.key(), current_transfers).is_some() {
+        // Only resharding/filtered transfers have a separate destination shard
+        let dest_shard_replicas = destination_replicas.unwrap_or(source_replicas);
+        let start_fully_applied = dest_shard_replicas
+            .get(&transfer.to)
+            .is_some_and(|state| state.is_partial_or_recovery());
+
+        if start_fully_applied {
+            return Err(CollectionError::bad_request(format!(
+                "Shard {} is already involved in transfer {} -> {}",
+                transfer.shard_id, transfer.from, transfer.to,
+            )));
+        }
+    }
+
+    // The transfer's own key is handled above; scan only other transfers
+    let other_transfers = current_transfers
+        .iter()
+        .filter(|t| t.key() != transfer.key());
+    if let Some(existing_transfer) = check_transfer_conflicts(transfer, other_transfers) {
         return Err(CollectionError::bad_request(format!(
             "Shard {} is already involved in transfer {} -> {}",
             transfer.shard_id, existing_transfer.from, existing_transfer.to,
