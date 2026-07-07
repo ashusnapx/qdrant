@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashSet};
 use common::counter::hardware_accumulator::HwMeasurementAcc;
 use segment::types::ShardKey;
 
-use crate::collection::Collection;
+use crate::collection::{AbortReshardingScope, Collection};
 use crate::config::ShardingMethod;
 use crate::operations::types::{CollectionError, CollectionResult};
 use crate::operations::{
@@ -193,7 +193,8 @@ impl Collection {
         // swallowed failure could leave resharding_state.json referencing a
         // dropped key.
         if let Some(state) = resharding_state {
-            self.abort_resharding(state.key(), true).await?;
+            self.abort_resharding(state.key(), true, AbortReshardingScope::default())
+                .await?;
         }
 
         // Invalidate local shard cleaning tasks
